@@ -44,6 +44,14 @@ import {
 } from "./report-data";
 import { formatReportNumber } from "./report-number";
 import jwt from "jsonwebtoken";
+import {
+  buildReportLink,
+  verifyReportLinkToken,
+  renderReportLinkPage,
+  renderReportLinkError,
+} from "./report-link";
+import fs from "fs";
+import path from "path";
 
 // Validation schemas
 const updateNotificationTokenSchema = z.object({
@@ -2948,6 +2956,76 @@ ${statusInfo.message}
     }
   });
 
+  // ===== Public short report links (sent to customers by SMS) =====
+  // /r/:orderId/:token        -> mobile-friendly HTML page (works on Android + iOS)
+  // /r/:orderId/:token/pdf    -> the PDF itself (?download=1 to force download)
+  const sendReportLinkError = (
+    res: express.Response,
+    status: number,
+    kind: "expired" | "invalid" | "notfound",
+  ) => {
+    res
+      .status(status)
+      .set("Content-Type", "text/html; charset=utf-8")
+      .set("Cache-Control", "no-store")
+      .send(renderReportLinkError(kind));
+  };
+
+  app.get("/r-assets/logo.png", (_req, res) => {
+    const candidates = [
+      path.join(process.cwd(), "attached_assets", "sp-logo.png"),
+      path.join(process.cwd(), "server", "fonts", "sp-logo.png"),
+    ];
+    const found = candidates.find((p) => fs.existsSync(p));
+    if (!found) return res.status(404).end();
+    res.set("Cache-Control", "public, max-age=86400");
+    res.sendFile(found);
+  });
+
+  app.get("/r/:orderId/:token", async (req, res) => {
+    try {
+      const { orderId, token } = req.params;
+      const check = verifyReportLinkToken(orderId, token);
+      if (check !== "ok") return sendReportLinkError(res, 403, check);
+
+      const pdfData = await buildOrderPdfData(orderId);
+      if (!pdfData) return sendReportLinkError(res, 404, "notfound");
+
+      res
+        .status(200)
+        .set("Content-Type", "text/html; charset=utf-8")
+        .set("Cache-Control", "no-store")
+        .set("X-Robots-Tag", "noindex, nofollow")
+        .send(
+          renderReportLinkPage(
+            pdfData,
+            `/r/${encodeURIComponent(orderId)}/${token}/pdf`,
+          ),
+        );
+    } catch (error) {
+      console.error("Public report page error:", error);
+      if (!res.headersSent) sendReportLinkError(res, 500, "notfound");
+    }
+  });
+
+  app.get("/r/:orderId/:token/pdf", async (req, res) => {
+    try {
+      const { orderId, token } = req.params;
+      const check = verifyReportLinkToken(orderId, token);
+      if (check !== "ok") return sendReportLinkError(res, 403, check);
+
+      const pdfData = await buildOrderPdfData(orderId);
+      if (!pdfData) return sendReportLinkError(res, 404, "notfound");
+
+      await generateOrderReportPdf(pdfData, res, {
+        download: req.query.download === "1" || req.query.download === "true",
+      });
+    } catch (error) {
+      console.error("Public report PDF error:", error);
+      if (!res.headersSent) sendReportLinkError(res, 500, "notfound");
+    }
+  });
+
   // Share order report via SMS - sends PDF link (Admin only)
   app.post(
     "/api/admin/orders/:orderId/share-report",
@@ -2977,21 +3055,11 @@ ${statusInfo.message}
           return res.status(404).json({ error: "Order not found" });
         }
 
-        // Generate JWT token for PDF access (valid 7 days)
-        const jwtSecret =
-          process.env.REPORT_JWT_SECRET ||
-          process.env.DATABASE_URL ||
-          "report-secret";
-        const pdfToken = jwt.sign(
-          { orderId, exp: Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60 },
-          jwtSecret,
-        );
+        // Short signed link (valid 7 days) -> mobile HTML page + PDF.
+        // The old /api/reports/pdf?token=<JWT> links stay valid for already-sent SMS.
+        const pdfUrl = buildReportLink(req, orderId);
 
-        const baseUrl =
-          process.env.APP_URL || `${req.protocol}://${req.get("host")}`;
-        const pdfUrl = `${baseUrl}/api/reports/pdf?orderId=${orderId}&token=${pdfToken}`;
-
-        const smsText = `تفاصيل الطلب والتقرير والفواتير:\n${pdfUrl}`;
+        const smsText = `تفاصيل الطلب والتقرير والفاتورة:\n${pdfUrl}`;
 
         const results: { phone: string; success: boolean; error?: string }[] =
           [];
