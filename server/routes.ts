@@ -597,6 +597,51 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // ===== Reports Routes =====
 
+  // NOTE: must be registered BEFORE "/api/reports/:id", otherwise Express
+  // matches "pdf" as a report id and returns {"error":"Report not found"}.
+  // Get PDF report (public - requires valid token in URL)
+  app.get("/api/reports/pdf", async (req, res) => {
+    try {
+      const { orderId, token } = req.query;
+      if (
+        !orderId ||
+        !token ||
+        typeof orderId !== "string" ||
+        typeof token !== "string"
+      ) {
+        return res
+          .status(400)
+          .json({ error: "orderId and token are required" });
+      }
+
+      const jwtSecret =
+        process.env.REPORT_JWT_SECRET ||
+        process.env.DATABASE_URL ||
+        "report-secret";
+      let decoded: { orderId: string };
+      try {
+        decoded = jwt.verify(token, jwtSecret) as { orderId: string };
+      } catch {
+        return res.status(403).json({ error: "Invalid or expired link" });
+      }
+      if (decoded.orderId !== orderId) {
+        return res.status(403).json({ error: "Invalid token" });
+      }
+
+      const pdfData = await buildOrderPdfData(orderId);
+      if (!pdfData) {
+        return res.status(404).json({ error: "Order not found" });
+      }
+
+      await generateOrderReportPdf(pdfData, res);
+    } catch (error) {
+      console.error("Generate report PDF error:", error);
+      if (!res.headersSent) {
+        res.status(500).json({ error: "Server error" });
+      }
+    }
+  });
+
   // List all reports
   app.get("/api/reports", requireAuth, async (req, res) => {
     try {
@@ -2912,49 +2957,6 @@ ${statusInfo.message}
       }
     },
   );
-
-  // Get PDF report (public - requires valid token in URL)
-  app.get("/api/reports/pdf", async (req, res) => {
-    try {
-      const { orderId, token } = req.query;
-      if (
-        !orderId ||
-        !token ||
-        typeof orderId !== "string" ||
-        typeof token !== "string"
-      ) {
-        return res
-          .status(400)
-          .json({ error: "orderId and token are required" });
-      }
-
-      const jwtSecret =
-        process.env.REPORT_JWT_SECRET ||
-        process.env.DATABASE_URL ||
-        "report-secret";
-      let decoded: { orderId: string };
-      try {
-        decoded = jwt.verify(token, jwtSecret) as { orderId: string };
-      } catch {
-        return res.status(403).json({ error: "Invalid or expired link" });
-      }
-      if (decoded.orderId !== orderId) {
-        return res.status(403).json({ error: "Invalid token" });
-      }
-
-      const pdfData = await buildOrderPdfData(orderId);
-      if (!pdfData) {
-        return res.status(404).json({ error: "Order not found" });
-      }
-
-      await generateOrderReportPdf(pdfData, res);
-    } catch (error) {
-      console.error("Generate report PDF error:", error);
-      if (!res.headersSent) {
-        res.status(500).json({ error: "Server error" });
-      }
-    }
-  });
 
   // ===== Public short report links (sent to customers by SMS) =====
   // /r/:orderId/:token        -> mobile-friendly HTML page (works on Android + iOS)
