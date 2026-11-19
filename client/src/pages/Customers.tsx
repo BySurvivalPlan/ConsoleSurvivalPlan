@@ -249,7 +249,7 @@ export default function Customers() {
                         </Avatar>
                         <div>
                           <div className="font-medium" data-testid={`text-name-${customer.id}`}>
-                            {customer.name || language === 'ar' ? "غير محدد" : "N/A"}
+                            {customer.name || (language === 'ar' ? "غير محدد" : "N/A")}
                           </div>
                           <div className="text-sm text-muted-foreground">
                             {new Date(customer.createdAt!).toLocaleDateString()}

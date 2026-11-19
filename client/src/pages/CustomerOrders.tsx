@@ -665,7 +665,15 @@ export default function CustomerOrders() {
                         {language === 'ar' ? order.service?.nameAr : order.service?.nameEn}
                       </TableCell>
                       )}
-                      {isVisible("customer") && <TableCell>{order.customer?.name}</TableCell>}
+                      {isVisible("customer") && (
+                      <TableCell>
+                        {order.customer?.name || (
+                          <span className="text-muted-foreground">
+                            {language === 'ar' ? "بدون اسم" : "No name"}
+                          </span>
+                        )}
+                      </TableCell>
+                      )}
                       {isVisible("phone") && <TableCell className="text-sm">{order.customer?.phone}</TableCell>}
                       {isVisible("address") && (
                       <TableCell title={`${order.fullAddress}, ${order.city}`}>

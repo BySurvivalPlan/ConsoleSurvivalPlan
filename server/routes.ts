@@ -1713,7 +1713,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         if (firstName !== undefined) updates.firstName = firstName;
         if (lastName !== undefined) updates.lastName = lastName;
         if (accountType !== undefined) updates.accountType = accountType;
-        if (fullName !== undefined) updates.name = fullName;
+        // storage.updateCustomer rebuilds `name` from first + last name.
 
         if (Object.keys(updates).length > 0) {
           const updated = await storage.updateCustomer(customer.id, updates);

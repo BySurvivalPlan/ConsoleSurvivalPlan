@@ -46,6 +46,29 @@ import {
 import { db } from "./db";
 import { eq, desc, and, sql, isNotNull, inArray, lt, gte } from "drizzle-orm";
 
+function joinCustomerName(
+  firstName: string | null | undefined,
+  lastName: string | null | undefined,
+): string | undefined {
+  const full = [firstName, lastName]
+    .map((v) => (typeof v === "string" ? v.trim() : ""))
+    .filter((v) => v.length > 0)
+    .join(" ");
+  return full || undefined;
+}
+
+/** Fill `name` from first/last name when it is empty, so every screen shows a name. */
+function withCustomerDisplayName(customer: Customer): Customer {
+  if (customer.name && customer.name.trim()) return customer;
+  const full = joinCustomerName(customer.firstName, customer.lastName);
+  return full ? { ...customer, name: full } : customer;
+}
+
+const customerNameSql = sql<string | null>`COALESCE(
+  NULLIF(TRIM(${customers.name}), ''),
+  NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(${customers.firstName}), ''), NULLIF(TRIM(${customers.lastName}), ''))), '')
+)`;
+
 export type DashboardStats = {
   activeOrders: number;
   completedOrders: number;
@@ -131,6 +154,7 @@ export interface IStorage {
   createCustomer(customer: InsertCustomer): Promise<Customer>;
   updateCustomer(id: string, customer: Partial<InsertCustomer>): Promise<Customer | undefined>;
   deleteCustomer(id: string): Promise<boolean>;
+  backfillCustomerNames(): Promise<number>;
 
   // OTPs
   createOtp(otp: InsertOtp): Promise<Otp>;
@@ -497,33 +521,65 @@ export class DatabaseStorage implements IStorage {
   // Customers
   async getCustomer(id: string): Promise<Customer | undefined> {
     const [customer] = await db.select().from(customers).where(eq(customers.id, id));
-    return customer || undefined;
+    return customer ? withCustomerDisplayName(customer) : undefined;
   }
 
   async getCustomerByPhone(phone: string): Promise<Customer | undefined> {
     const [customer] = await db.select().from(customers).where(eq(customers.phone, phone));
-    return customer || undefined;
+    return customer ? withCustomerDisplayName(customer) : undefined;
   }
 
   async listCustomers(): Promise<Customer[]> {
-    return await db.select().from(customers).orderBy(desc(customers.createdAt));
+    const rows = await db.select().from(customers).orderBy(desc(customers.createdAt));
+    return rows.map(withCustomerDisplayName);
   }
 
   async createCustomer(insertCustomer: InsertCustomer): Promise<Customer> {
+    const values = { ...insertCustomer };
+    if (!values.name || !String(values.name).trim()) {
+      const full = joinCustomerName(values.firstName, values.lastName);
+      if (full) values.name = full;
+    }
     const [customer] = await db
       .insert(customers)
-      .values(insertCustomer)
+      .values(values)
       .returning();
-    return customer;
+    return withCustomerDisplayName(customer);
   }
 
   async updateCustomer(id: string, updateData: Partial<InsertCustomer>): Promise<Customer | undefined> {
+    const data = { ...updateData };
+    // The mobile app only sends firstName/lastName when the customer completes
+    // their profile. Keep the "name" column (used by the dashboard) in sync.
+    const namePartsChanged = data.firstName !== undefined || data.lastName !== undefined;
+    const nameProvided = typeof data.name === "string" && data.name.trim().length > 0;
+    if (namePartsChanged && !nameProvided) {
+      const [current] = await db.select().from(customers).where(eq(customers.id, id));
+      if (current) {
+        const full = joinCustomerName(
+          data.firstName !== undefined ? data.firstName : current.firstName,
+          data.lastName !== undefined ? data.lastName : current.lastName,
+        );
+        if (full) data.name = full;
+      }
+    }
     const [customer] = await db
       .update(customers)
-      .set(updateData)
+      .set(data)
       .where(eq(customers.id, id))
       .returning();
-    return customer || undefined;
+    return customer ? withCustomerDisplayName(customer) : undefined;
+  }
+
+  /** One-time, idempotent fix for customers saved before the name sync existed. */
+  async backfillCustomerNames(): Promise<number> {
+    const result = await db.execute(sql`
+      UPDATE customers
+      SET name = NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(first_name), ''), NULLIF(TRIM(last_name), ''))), '')
+      WHERE (name IS NULL OR TRIM(name) = '')
+        AND (COALESCE(TRIM(first_name), '') <> '' OR COALESCE(TRIM(last_name), '') <> '')
+    `);
+    return (result as any)?.rowCount ?? 0;
   }
 
   async deleteCustomer(id: string): Promise<boolean> {
@@ -748,7 +804,7 @@ export class DatabaseStorage implements IStorage {
         fullAddress: customerOrders.fullAddress,
         city: customerOrders.city,
         buildingNumber: customerOrders.buildingNumber,
-        customerName: customers.name,
+        customerName: customerNameSql,
         customerPhone: customers.phone,
         technicianName: users.name,
         serviceNameAr: services.nameAr,
@@ -825,7 +881,7 @@ export class DatabaseStorage implements IStorage {
         orderId: customerOrders.id,
         orderType: customerOrders.orderType,
         status: customerOrders.status,
-        customerName: customers.name,
+        customerName: customerNameSql,
         technicianName: users.name,
       })
       .from(formResponses)

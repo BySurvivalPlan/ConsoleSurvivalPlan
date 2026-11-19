@@ -4,6 +4,7 @@ import cors from "cors";
 import { registerRoutes } from "./routes";
 import { setupVite, serveStatic, log } from "./vite";
 import { startPendingOrderReminderJob } from "./pending-order-reminders";
+import { storage } from "./storage";
 
 const app = express();
 
@@ -104,6 +105,13 @@ app.use((req, res, next) => {
     () => {
       log(`serving on port ${port}`);
       startPendingOrderReminderJob();
+      // Fill missing customer names (old customers saved with first/last name only)
+      storage
+        .backfillCustomerNames()
+        .then((count) => {
+          if (count > 0) log(`backfilled names for ${count} customer(s)`);
+        })
+        .catch((error) => console.error("Customer name backfill failed:", error));
     }
   );
 })();
