@@ -21,6 +21,7 @@ import {
 import { z } from "zod";
 import { fromZodError } from "zod-validation-error";
 import bcrypt from "bcryptjs";
+import { describeLoginBody, logLoginStage, parseLoginBody } from "./auth-login";
 import { ObjectStorageService } from "./objectStorage";
 import {
   createFormImageUpload,
@@ -142,17 +143,6 @@ function isAdminOrManager(user: { role: string } | undefined | null): boolean {
 
 // Middleware to check if user is authenticated
 function requireAuth(req: any, res: any, next: any) {
-  console.log(`[AUTH] ===== REQUIRE AUTH CHECK =====`);
-  console.log(`[AUTH] SessionID: ${req.sessionID}`);
-  console.log(`[AUTH] Session exists: ${!!req.session}`);
-  console.log(`[AUTH] Session userId: ${req.session?.userId}`);
-  console.log(
-    `[AUTH] Session keys: ${
-      req.session ? Object.keys(req.session) : "no session"
-    }`,
-  );
-  console.log(`[AUTH] Full session:`, req.session);
-
   // Debug: Check if session exists at all
   if (!req.session) {
     console.log(`[AUTH] ❌ No session object found`);
@@ -228,25 +218,20 @@ export async function registerRoutes(app: Express): Promise<Server> {
       const originalSet = sessionOptions.store.set.bind(sessionOptions.store);
       const originalGet = sessionOptions.store.get.bind(sessionOptions.store);
 
+      // Log store errors only. Session ids and session contents are never logged.
       sessionOptions.store.set = (sid, session, callback) => {
-        console.log(`[SESSION_STORE] Setting session ${sid}:`, session);
         originalSet(sid, session, (err) => {
           if (err) {
-            console.error(`[SESSION_STORE] Error setting session ${sid}:`, err);
-          } else {
-            console.log(`[SESSION_STORE] Successfully set session ${sid}`);
+            console.error(`[SESSION_STORE] Error setting session:`, err);
           }
-          callback(err);
+          callback?.(err);
         });
       };
 
       sessionOptions.store.get = (sid, callback) => {
-        console.log(`[SESSION_STORE] Getting session ${sid}`);
         originalGet(sid, (err, session) => {
           if (err) {
-            console.error(`[SESSION_STORE] Error getting session ${sid}:`, err);
-          } else {
-            console.log(`[SESSION_STORE] Retrieved session ${sid}:`, session);
+            console.error(`[SESSION_STORE] Error getting session:`, err);
           }
           callback(err, session);
         });
@@ -325,18 +310,26 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Login
   app.post("/api/auth/login", async (req, res) => {
+    // Safe diagnostics only: types, lengths, field names, booleans.
+    const diag: Record<string, unknown> = {
+      contentType: req.headers["content-type"] ?? null,
+      ...describeLoginBody(req.body),
+    };
     try {
-      const { username, password } = req.body;
+      const input = parseLoginBody(req.body);
 
-      if (!username || !password) {
+      if (!input.ok) {
+        logLoginStage("validation_failed", { ...diag, reason: input.reason });
         return res
           .status(400)
           .json({ error: "Username and password are required" });
       }
+      const { password } = input;
 
       // Test database connection before attempting login
       const dbConnected = await testDatabaseConnection();
       if (!dbConnected) {
+        logLoginStage("db_unavailable", diag);
         console.error("[Login] Database connection failed");
         return res.status(503).json({
           error: "Database unavailable",
@@ -345,45 +338,77 @@ export async function registerRoutes(app: Express): Promise<Server> {
         });
       }
 
-      const user = await storage.getUserByUsername(username);
+      // 1) Exact match (unchanged behaviour).
+      // 2) The mobile app may add surrounding spaces or capitalise the first
+      //    letter, and it cannot be changed, so fall back to a lookup that
+      //    ignores case and surrounding spaces - only when it is unambiguous.
+      let user = await storage.getUserByUsername(input.username);
+      let matchedBy = user ? "exact" : "none";
+      if (!user) {
+        const candidates = await storage.findUsersByUsernameInsensitive(
+          input.trimmedUsername,
+          2,
+        );
+        diag.caseInsensitiveMatches = candidates.length;
+        if (candidates.length === 1) {
+          user = candidates[0];
+          matchedBy = "case_insensitive";
+        }
+      }
+      diag.userFound = !!user;
+      diag.matchedBy = matchedBy;
 
       if (!user) {
+        logLoginStage("user_not_found", diag);
         return res.status(401).json({ error: "Invalid credentials" });
       }
 
-      const isValidPassword = await bcrypt.compare(password, user.password);
+      const storedHash: unknown = user.password;
+      diag.storedHashExists =
+        typeof storedHash === "string" && storedHash.length > 0;
+      diag.storedHashLength =
+        typeof storedHash === "string" ? storedHash.length : null;
+
+      let isValidPassword: boolean;
+      try {
+        isValidPassword = await bcrypt.compare(password, user.password);
+      } catch (compareError) {
+        logLoginStage("bcrypt_error", {
+          ...diag,
+          errorName:
+            compareError instanceof Error ? compareError.name : typeof compareError,
+        });
+        throw compareError;
+      }
+      diag.bcryptMatch = isValidPassword;
 
       if (!isValidPassword) {
+        logLoginStage("password_mismatch", diag);
         return res.status(401).json({ error: "Invalid credentials" });
       }
-      console.log(`[LOGIN] User:`, user);
 
       // Save userId to session
       req.session.userId = user.id;
-      req.session.username = user.username; // Add more data for testing
-      console.log(
-        `[LOGIN] Session created for user: ${user.id}, sessionID: ${req.sessionID}`,
-      );
-      console.log(`[LOGIN] Session data after setting userId:`, req.session);
+      req.session.username = user.username;
 
       // Force session save and wait for it
       await new Promise((resolve, reject) => {
         req.session.save((err) => {
           if (err) {
+            logLoginStage("session_save_failed", diag);
             console.error(`[LOGIN] Error saving session:`, err);
             reject(err);
           } else {
-            console.log(
-              `[LOGIN] Session saved successfully, sessionID: ${req.sessionID}`,
-            );
             resolve(true);
           }
         });
       });
 
+      logLoginStage("success", diag);
       const { password: _, ...userWithoutPassword } = user;
       res.json({ user: userWithoutPassword });
     } catch (error) {
+      logLoginStage("exception", diag);
       console.error("Login error:", error);
       const errorMessage =
         error instanceof Error ? error.message : "Unknown error";

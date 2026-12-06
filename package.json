@@ -7,6 +7,7 @@
     "dev": "cross-env NODE_ENV=development tsx server/index.ts",
     "build": "vite build && esbuild server/index.ts --platform=node --packages=external --bundle --format=esm --outfile=dist/server/index.js && node -e \"const fs=require('fs'); fs.copyFileSync('al-najat-firebase-adminsdk-fbsvc-38c9d192e9.json', 'dist/al-najat-firebase-adminsdk-fbsvc-38c9d192e9.json');\"",
     "check": "tsc",
+    "test": "tsx --test server/auth-login.test.ts",
     "db:push": "drizzle-kit push"
   },
   "dependencies": {

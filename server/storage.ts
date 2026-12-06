@@ -91,6 +91,7 @@ export interface IStorage {
   // Users
   getUser(id: string): Promise<User | undefined>;
   getUserByUsername(username: string): Promise<User | undefined>;
+  findUsersByUsernameInsensitive(username: string, limit?: number): Promise<User[]>;
   createUser(user: InsertUser): Promise<User>;
   updateUser(id: string, user: Partial<InsertUser>): Promise<User | undefined>;
   deleteUser(id: string): Promise<boolean>;
@@ -243,6 +244,15 @@ export class DatabaseStorage implements IStorage {
   async getUserByUsername(username: string): Promise<User | undefined> {
     const [user] = await db.select().from(users).where(eq(users.username, username));
     return user || undefined;
+  }
+
+  /** Users whose username matches ignoring letter case and surrounding spaces. */
+  async findUsersByUsernameInsensitive(username: string, limit = 2): Promise<User[]> {
+    return await db
+      .select()
+      .from(users)
+      .where(sql`lower(trim(${users.username})) = lower(trim(${username}))`)
+      .limit(limit);
   }
 
   async createUser(insertUser: InsertUser): Promise<User> {
